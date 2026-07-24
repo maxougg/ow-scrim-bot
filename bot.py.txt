@@ -1,0 +1,182 @@
+import os
+import sqlite3
+import datetime
+from dotenv import load_dotenv
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+load_dotenv()
+TOKEN = os.getenv("DISCORD_TOKEN")
+DB_PATH = os.getenv("DB_PATH", "scrims.db")
+
+RANKS = [
+    "Bronze", "Silver", "Gold", "Platinum",
+    "Diamond", "Master", "Grandmaster", "Top 500",
+]
+
+DIFFICULTIES = ["Too Easy", "Easy", "Hard", "Too Hard"]
+
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+# ---------- Database setup ----------
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scrims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            level TEXT NOT NULL,
+            notes TEXT,
+            posted_at TEXT NOT NULL,
+            rating INTEGER,
+            difficulty TEXT,
+            rated_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+# ---------- Events ----------
+
+@bot.event
+async def on_ready():
+    get_db().close()
+    try:
+        synced = await bot.tree.sync()
+        print(f"Logged in as {bot.user}. Synced {len(synced)} commands.")
+    except Exception as e:
+        print(f"Sync failed: {e}")
+
+
+# ---------- /lfs-post ----------
+
+@bot.tree.command(name="lfs-post", description="Post a Looking For Scrim (LFS) message")
+@app_commands.describe(level="Rank/level you want to scrim at", notes="Optional details (time, roles needed, etc.)")
+@app_commands.choices(level=[app_commands.Choice(name=r, value=r) for r in RANKS])
+async def lfs_post(interaction: discord.Interaction, level: app_commands.Choice[str], notes: str = ""):
+    embed = discord.Embed(
+        title="Looking For Scrim (LFS)",
+        description=f"**Level:** {level.value}\n**Posted by:** {interaction.user.mention}",
+        color=discord.Color.orange(),
+        timestamp=datetime.datetime.utcnow(),
+    )
+    if notes:
+        embed.add_field(name="Notes", value=notes, inline=False)
+    embed.set_footer(text="React or reply in this channel to arrange the scrim.")
+
+    await interaction.response.send_message(embed=embed)
+    sent = await interaction.original_response()
+
+    conn = get_db()
+    conn.execute(
+        """INSERT INTO scrims (guild_id, channel_id, message_id, user_id, level, notes, posted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            interaction.guild_id,
+            interaction.channel_id,
+            sent.id,
+            interaction.user.id,
+            level.value,
+            notes,
+            datetime.datetime.utcnow().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+# ---------- /lfs-rate ----------
+
+async def unrated_autocomplete(interaction: discord.Interaction, current: str):
+    conn = get_db()
+    rows = conn.execute(
+        """SELECT id, level, posted_at FROM scrims
+           WHERE user_id = ? AND rating IS NULL
+           ORDER BY posted_at DESC LIMIT 25""",
+        (interaction.user.id,),
+    ).fetchall()
+    conn.close()
+
+    choices = []
+    for row_id, level, posted_at in rows:
+        date_str = posted_at[:10]
+        label = f"#{row_id} - {level} - {date_str}"
+        if current.lower() in label.lower():
+            choices.append(app_commands.Choice(name=label, value=row_id))
+    return choices[:25]
+
+
+@bot.tree.command(name="lfs-rate", description="Rate a scrim you posted")
+@app_commands.describe(scrim="Pick the scrim to rate", score="1-10 quality score", difficulty="How the scrim felt")
+@app_commands.autocomplete(scrim=unrated_autocomplete)
+@app_commands.choices(difficulty=[app_commands.Choice(name=d, value=d) for d in DIFFICULTIES])
+async def lfs_rate(interaction: discord.Interaction, scrim: int, score: app_commands.Range[int, 1, 10], difficulty: app_commands.Choice[str]):
+    conn = get_db()
+    row = conn.execute(
+        "SELECT id FROM scrims WHERE id = ? AND user_id = ? AND rating IS NULL",
+        (scrim, interaction.user.id),
+    ).fetchone()
+
+    if not row:
+        conn.close()
+        await interaction.response.send_message(
+            "Couldn't find that scrim, or it's already rated. Use the dropdown to pick a valid one.",
+            ephemeral=True,
+        )
+        return
+
+    conn.execute(
+        "UPDATE scrims SET rating = ?, difficulty = ?, rated_at = ? WHERE id = ?",
+        (score, difficulty.value, datetime.datetime.utcnow().isoformat(), scrim),
+    )
+    conn.commit()
+    conn.close()
+
+    await interaction.response.send_message(
+        f"Logged: scrim #{scrim} rated **{score}/10**, difficulty **{difficulty.value}**.",
+        ephemeral=True,
+    )
+
+
+# ---------- /lfs-history ----------
+
+@bot.tree.command(name="lfs-history", description="See your rated scrim history")
+async def lfs_history(interaction: discord.Interaction):
+    conn = get_db()
+    rows = conn.execute(
+        """SELECT level, rating, difficulty, posted_at FROM scrims
+           WHERE user_id = ? AND rating IS NOT NULL
+           ORDER BY posted_at DESC LIMIT 10""",
+        (interaction.user.id,),
+    ).fetchall()
+    conn.close()
+
+    if not rows:
+        await interaction.response.send_message("No rated scrims yet.", ephemeral=True)
+        return
+
+    lines = []
+    for level, rating, difficulty, posted_at in rows:
+        date_str = posted_at[:10]
+        lines.append(f"**{date_str}** - {level} - {rating}/10 - {difficulty}")
+
+    embed = discord.Embed(
+        title=f"Scrim History for {interaction.user.display_name}",
+        description="\n".join(lines),
+        color=discord.Color.blue(),
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+bot.run(TOKEN)
